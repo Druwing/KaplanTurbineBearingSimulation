@@ -25,6 +25,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from realistic_simulation import resample_profile, simulate_unit_realistic
+
 DATA_URL = "https://api.researchdata.se/dataset/2025-35/1/file/zip"
 DEFAULT_ZIP = Path("kaplan_dataset.zip")
 REQUIRED = [
@@ -125,6 +127,45 @@ def read_profile(zf: zipfile.ZipFile, turbine: str, stride: int) -> tuple[pd.Dat
         "oil_temperature_present_but_not_used_for_wear": bool("t_oilAvg" in profile.columns),
         "system_pressure_present": bool("p_sysAvg" in profile.columns),
         "q95_pressure_delta_dataset_units": q95_delta_p,
+    }
+    return profile, metadata
+
+
+def read_profile_from_legacy_csv(csv_dir: Path, turbine: str) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Reconstrói o perfil operacional a partir dos CSVs sintéticos já gerados.
+
+    Útil quando o ZIP oficial não está disponível: a trajetória mais longa de
+    cada turbina contém a série operacional original (amostrada a ~15 min)
+    antes de qualquer repetição.
+    """
+    candidates = [csv_dir / f"rul_sintetico_bucha_{turbine}.csv",
+                  csv_dir / f"rul_sintetico_bucha_{turbine}.csv.gz"]
+    path = next((c for c in candidates if c.exists()), None)
+    if path is None:
+        raise FileNotFoundError(f"CSV legado de {turbine} não encontrado em {csv_dir}")
+    df = pd.read_csv(path)
+    df = df.loc[df["is_failure_event_sim"] == 0]
+    longest = df.groupby("scenario_id").size().idxmax()
+    traj = df.loc[df["scenario_id"] == longest].reset_index(drop=True)
+    wraps = np.where(np.diff(traj["Time_dataset_days"].to_numpy()) < 0)[0]
+    if len(wraps):
+        traj = traj.iloc[: wraps[0] + 1]
+    cols = [c for c in [
+        "Time_dataset_days", "p_closeAvg", "p_closeMin", "p_closeMax", "p_openAvg",
+        "p_openMin", "p_openMax", "Glycerol", "t_oilAvg", "p_sysAvg",
+        "abs_pressure_delta_dataset_units", "pressure_load_ratio_proxy",
+        "activity_proxy_from_pressure_span", "dt_hours",
+    ] if c in traj.columns and traj[c].notna().any()]
+    profile = traj[cols].copy()
+    metadata = {
+        "source_member": str(path.name),
+        "valid_input_rows": int(len(profile)),
+        "profile_rows_after_stride": int(len(profile)),
+        "stride": 15,
+        "dataset_span_days": float(profile["Time_dataset_days"].iloc[-1]),
+        "median_sample_interval_min": float(np.median(profile["dt_hours"]) * 60.0),
+        "oil_temperature_present_but_not_used_for_wear": bool("t_oilAvg" in profile.columns),
+        "system_pressure_present": bool("p_sysAvg" in profile.columns),
     }
     return profile, metadata
 
@@ -258,6 +299,28 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-cycles", type=int, default=5, help="Máximo de repetições da série operacional.")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--k-sigma", type=float, default=0.35, help="Dispersão lognormal entre coeficientes K dos cenários.")
+    p.add_argument("--mode", choices=["realistic", "legacy"], default="realistic",
+                   help="realistic: frota estocástica com sensores indiretos; legacy: comportamento original.")
+    p.add_argument("--profile-csv-dir", type=Path, default=None,
+                   help="Usa os CSVs legados rul_sintetico_bucha_*.csv desta pasta como perfil operacional, sem ZIP.")
+
+    real = p.add_argument_group("modo realista (hipóteses de demonstração)")
+    real.add_argument("--resample-hours", type=float, default=2.0, help="Resolução temporal da saída realista.")
+    real.add_argument("--block-days", type=float, default=7.0, help="Tamanho do bloco no block bootstrap do perfil.")
+    real.add_argument("--load-sigma", type=float, default=0.10, help="Dispersão lognormal da carga entre unidades.")
+    real.add_argument("--limit-cv", type=float, default=0.06, help="Coef. de variação do limite de desgaste por unidade.")
+    real.add_argument("--initial-wear-max-um", type=float, default=20.0, help="Desgaste/folga extra inicial máximo.")
+    real.add_argument("--gamma-cv", type=float, default=0.6, help="CV dos incrementos do processo Gamma por passo.")
+    real.add_argument("--shock-mtbf-h", type=float, default=1500.0, help="Tempo médio entre choques (Poisson).")
+    real.add_argument("--shock-mean-um", type=float, default=4.0, help="Desgaste médio por choque.")
+    real.add_argument("--lube-mtbf-h", type=float, default=2500.0, help="Tempo médio até episódio de lubrificação degradada.")
+    real.add_argument("--lube-duration-h", type=float, default=150.0, help="Duração média do episódio de lubrificação degradada.")
+    real.add_argument("--lube-wear-factor", type=float, default=2.0, help="Multiplicador de K durante lubrificação degradada.")
+    real.add_argument("--probe-noise-um", type=float, default=18.0, help="Ruído branco da sonda de deslocamento.")
+    real.add_argument("--probe-drift-um-sqrt-h", type=float, default=0.25, help="Deriva (passeio aleatório) da sonda.")
+    real.add_argument("--missing-prob", type=float, default=0.01, help="Probabilidade de amostra ausente por sensor.")
+    real.add_argument("--outage-rate-per-h", type=float, default=1.0 / 2000.0, help="Taxa de blocos de indisponibilidade.")
+    real.add_argument("--spike-prob", type=float, default=0.002, help="Probabilidade de pico espúrio por amostra.")
 
     cal = p.add_mutually_exclusive_group(required=True)
     cal.add_argument("--nominal-life-days", type=float,
@@ -303,7 +366,7 @@ def main() -> int:
     if not (0 < args.glycerol_factor <= 2):
         parser.error("glycerol-factor deve estar entre 0 e 2.")
 
-    if not args.zip_path.exists():
+    if args.profile_csv_dir is None and not args.zip_path.exists():
         try:
             download_dataset(args.zip_path)
         except Exception as exc:
@@ -318,25 +381,39 @@ def main() -> int:
     print("- A pressão diferencial é normalizada e mapeada para uma carga assumida; não é carga do mancal medida.")
     print("- Glycerol=1 usa fator neutro por padrão; qualquer fator diferente de 1 é hipótese.")
 
+    prefix = "rul_realista_bucha" if args.mode == "realistic" else "rul_sintetico_bucha"
     try:
-        with zipfile.ZipFile(args.zip_path) as zf:
-            for turbine in args.turbines:
-                print(f"\nLendo {turbine}...")
+        zf = None if args.profile_csv_dir is not None else zipfile.ZipFile(args.zip_path)
+        for turbine in args.turbines:
+            print(f"\nLendo {turbine}...")
+            if zf is None:
+                profile, metadata = read_profile_from_legacy_csv(args.profile_csv_dir, turbine)
+            else:
                 profile, metadata = read_profile(zf, turbine, args.stride)
-                print(f"  {metadata['valid_input_rows']:,} pontos válidos; {len(profile):,} usados após stride.")
-                output_file = args.out / f"rul_sintetico_bucha_{turbine}.csv.gz"
-                if output_file.exists():
-                    output_file.unlink()
-                with gzip.open(output_file, "wt", encoding="utf-8", newline="") as gz:
-                    for sid in range(1, args.scenarios + 1):
+            print(f"  {metadata['valid_input_rows']:,} pontos válidos; {len(profile):,} usados após stride.")
+            if args.mode == "realistic":
+                profile = resample_profile(profile, args.resample_hours)
+                print(f"  perfil reamostrado para {args.resample_hours:g} h: {len(profile):,} passos.")
+            output_file = args.out / f"{prefix}_{turbine}.csv.gz"
+            if output_file.exists():
+                output_file.unlink()
+            with gzip.open(output_file, "wt", encoding="utf-8", newline="") as gz:
+                header_written = False
+                for sid in range(1, args.scenarios + 1):
+                    if args.mode == "realistic":
+                        trajectory, summary = simulate_unit_realistic(profile, turbine, sid, args, rng)
+                    else:
                         trajectory, summary = simulate_scenario(profile, turbine, sid, args, rng)
-                        trajectory.to_csv(gz, index=False, header=(sid == 1))
-                        summary.update(metadata)
-                        summaries.append(summary)
-                        t_days = summary["simulated_failure_time_days"]
-                        t_text = f"{t_days:.1f} d" if np.isfinite(t_days) else "censurado"
-                        print(f"  cenário {sid}: {len(trajectory):,} linhas; evento simulado={t_text}")
-                print(f"  Saída: {output_file}")
+                    trajectory.to_csv(gz, index=False, header=not header_written)
+                    header_written = True
+                    summary.update(metadata)
+                    summaries.append(summary)
+                    t_days = summary["simulated_failure_time_days"]
+                    t_text = f"{t_days:.1f} d" if np.isfinite(t_days) else "censurado"
+                    print(f"  unidade {sid}: {len(trajectory):,} linhas; evento simulado={t_text}")
+            print(f"  Saída: {output_file}")
+        if zf is not None:
+            zf.close()
 
         summary_file = args.out / "resumo_parametros_e_cenarios.csv"
         pd.DataFrame(summaries).to_csv(summary_file, index=False)

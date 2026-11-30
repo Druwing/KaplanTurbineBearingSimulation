@@ -74,3 +74,15 @@ Use o código como prova de conceito e análise de sensibilidade. Separe trajet�
 4. **Khadke, B. (2023). _Pilot Study: Test Rig for Self-lubricating Kaplan Runner Bearings_.** [Registro e texto](https://www.diva-portal.org/smash/record.jsf?pid=diva2:1737138). Estudo de arranjo de um cubo Kaplan de uma unidade Vattenfall para uma bancada; descreve posições de mancais internos, radial externo e axial/de escora. É um estudo de caso, não uma configuração universal.
 5. **U.S. Bureau of Reclamation (2016). _Alignment of Vertical Shaft Hydro Units_, FIST 2-1.** [PDF](https://www.usbr.gov/power/data/fist/fist2_1/fist2-1_9.16.pdf). Referência para distinguir mancais-guia radiais e mancais de escora axiais em conjuntos hidrelétricos verticais e para exemplos de construções desses mancais.
 6. **Shutin, D. et al. (2023). “Method for On-Line Remaining Useful Life and Wear Prediction for Adjustable Journal Bearings Utilizing a Combination of Physics-Based and Data-Driven Models: A Numerical Investigation.” _Lubricants_, 11(1), 33.** [Artigo](https://www.mdpi.com/2075-4442/11/1/33). Exemplo de combinação de Archard, lubrificação hidrodinâmica e modelo de dados para mancal de deslizamento; não é uma validação para a turbina deste dataset.
+
+## Modo realista (padrão)
+
+`--mode realistic` (padrão) gera uma frota de unidades run-to-failure mais próxima de dados de campo, implementada em `realistic_simulation.py`: variabilidade unidade-a-unidade, block bootstrap do perfil operacional, degradação em três fases (amaciamento, Archard, acelerada), incrementos de processo Gamma, choques de Poisson, episódios de lubrificação degradada e sensores indiretos ruidosos (temperatura da bucha, vibração RMS, deslocamento radial) com deriva, picos e falhas de coleta. O desgaste verdadeiro fica em `wear_depth_true_um` como verdade de campo e não deve ser usado como atributo. Requer `numpy>=2.0`.
+
+Sem o ZIP oficial, o perfil pode vir dos CSVs legados:
+
+```bash
+python main.py --profile-csv-dir .. --out ../data --scenarios 25 --nominal-life-days 365
+```
+
+`--mode legacy` reproduz exatamente o comportamento anterior. Todos os coeficientes do modo realista (`--gamma-cv`, `--shock-mtbf-h`, `--probe-noise-um`, `--missing-prob` etc.) são hipóteses de demonstração, ajustáveis pela linha de comando.
